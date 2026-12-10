@@ -2,7 +2,7 @@
 
 use skrifa::{
     raw::{
-        tables::gsub::{Ligature, LigatureSubstFormat1, SubstitutionSubtables},
+        tables::gsub::{Ligature, LigatureSubst, LigatureSubstFormat1, SubstitutionSubtables},
         FontRef, TableProvider,
     },
     GlyphId, MetadataProvider,
@@ -37,7 +37,12 @@ impl<'a> Ligatures for FontRef<'a> {
                     None
                 }
             })
-            .flat_map(|table| table.iter().filter_map(Result::ok))
+            .flat_map(|table| {
+                table.iter().filter_map(|t| match t.ok()? {
+                    LigatureSubst::Format1(t) => Some(t),
+                    LigatureSubst::Format2(_) => None,
+                })
+            })
     }
 
     fn resolve_ligature(&self, name: &str) -> Result<Option<GlyphId>, IconResolutionError> {
@@ -93,7 +98,7 @@ impl<'a> Ligatures for FontRef<'a> {
                 set.ligatures()
                     .iter()
                     .filter_map(Result::ok)
-                    .map(move |liga| (first.into(), liga))
+                    .map(move |liga| (first, liga))
             })
     }
 }

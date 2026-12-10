@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use skrifa::instance::LocationRef;
-use skrifa::FontRef;
+use skrifa::{Font, FontRef};
 use sleipnir::draw_icon::{DrawIcon, DrawOptions, DrawType, ViewBoxMode};
 use sleipnir::iconid::IconIdentifier;
 use sleipnir::pathstyle::SvgPathStyle;
@@ -58,12 +58,26 @@ fn bench_icon2compose(c: &mut Criterion) {
 
 fn bench_text2png(c: &mut Criterion) {
     c.bench_function("text2png/simple", |b| {
-        let options = Text2PngOptions::new(CAVEAT_FONT_BYTES, 24.0);
-        b.iter(|| black_box(text2png(black_box("hello world"), black_box(&options))))
+        let font = Font::new(CAVEAT_FONT_BYTES, 0).unwrap();
+        let options = Text2PngOptions::new(24.0);
+        b.iter(|| {
+            black_box(text2png(
+                black_box("hello world"),
+                black_box(&font),
+                black_box(&options),
+            ))
+        })
     })
     .bench_function("text2png/color", |b| {
-        let options = Text2PngOptions::new(NOTO_EMOJI_FONT_BYTES, 24.0);
-        b.iter(|| black_box(text2png(black_box("🥳"), black_box(&options))))
+        let font = Font::new(NOTO_EMOJI_FONT_BYTES, 0).unwrap();
+        let options = Text2PngOptions::new(24.0);
+        b.iter(|| {
+            black_box(text2png(
+                black_box("🥳"),
+                black_box(&font),
+                black_box(&options),
+            ))
+        })
     });
 }
 

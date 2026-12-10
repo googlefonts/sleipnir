@@ -108,7 +108,7 @@ fn matches(
                     return Ok(false); // out of bounds
                 }
             }
-            condition => eprintln!("Unsupported condition {condition:?}"),
+            condition => eprintln!("Unsupported condition format {}", condition.format()),
         }
     }
     Ok(true)
@@ -171,6 +171,8 @@ fn apply_location_based_substitution(
                     let coverage = match single {
                         SingleSubst::Format1(single) => single.coverage()?,
                         SingleSubst::Format2(single) => single.coverage()?,
+                        SingleSubst::Format3(single) => single.coverage()?,
+                        SingleSubst::Format4(single) => single.coverage()?,
                     };
                     let Some(coverage_idx) = coverage.get(gid) else {
                         continue;
@@ -178,9 +180,21 @@ fn apply_location_based_substitution(
                     // This one is live
                     let new_gid = match single {
                         SingleSubst::Format1(single) => GlyphId::new(
-                            (gid.to_u32() as i32 + single.delta_glyph_id() as i32) as u32,
+                            (gid.to_u32() as i32).wrapping_add(single.delta_glyph_id() as i32)
+                                as u32
+                                & 0xFFFF,
                         ),
                         SingleSubst::Format2(single) => single
+                            .substitute_glyph_ids()
+                            .get(coverage_idx as usize)
+                            .map(|be| be.get().into())
+                            .unwrap_or(gid),
+                        SingleSubst::Format3(single) => GlyphId::new(
+                            (gid.to_u32() as i32).wrapping_add(single.delta_glyph_id().to_i32())
+                                as u32
+                                & 0xFF_FFFF,
+                        ),
+                        SingleSubst::Format4(single) => single
                             .substitute_glyph_ids()
                             .get(coverage_idx as usize)
                             .map(|be| be.get().into())

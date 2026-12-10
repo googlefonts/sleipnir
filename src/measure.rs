@@ -1,29 +1,19 @@
-use harfrust::{FontRef, GlyphBuffer, ShapeOptions, ShaperData, ShaperInstance, UnicodeBuffer};
-use skrifa::{
-    prelude::{LocationRef, Size},
-    FontRef as SkrifaFontRef, MetadataProvider,
-};
+use harfrust::{Buffer, Font, ShapeOptions, ShaperFont};
 
-pub fn shape<'a>(text: &str, font: &FontRef, location: impl Into<LocationRef<'a>>) -> GlyphBuffer {
-    let instance = ShaperInstance::from_coords(font, location.into().coords().iter().copied());
-    let data = ShaperData::new(font);
-    let shaper = data.shaper(font).instance(Some(&instance)).build();
+pub fn shape(text: &str, font: &Font) -> Buffer {
+    let shaper_font = ShaperFont::new(font);
 
-    let mut buffer = UnicodeBuffer::new();
+    let mut buffer = Buffer::new();
     buffer.push_str(text);
     buffer.guess_segment_properties();
-    shaper.shape(buffer, ShapeOptions::default())
+    harfrust::shape(&shaper_font, &mut buffer, ShapeOptions::default())
+        .expect("Failed to shape text");
+    buffer
 }
 
-fn get_text_width(
-    text: &str,
-    font: &FontRef,
-    skrifa_font: &SkrifaFontRef,
-    font_size: f32,
-    location: LocationRef,
-) -> f32 {
-    let glyphs = shape(text, font, location);
-    let upem = skrifa_font.metrics(Size::unscaled(), location).units_per_em as f32;
+fn get_text_width(text: &str, font: &Font, font_size: f32) -> f32 {
+    let glyphs = shape(text, font);
+    let upem = font.units_per_em() as f32;
     let scale = font_size / upem;
     glyphs
         .glyph_positions()
@@ -41,7 +31,7 @@ fn get_text_width(
 /// * `font_size`: The font size in pixels.
 /// * `line_spacing`: The multiplier for the font's default line height to determine line spacing.
 /// * `width`: A maximum width constraint for the text layout in pixels.
-/// * `font_bytes`: The font file bytes.
+/// * `font`: The font instance (at the desired variation location).
 ///
 /// # Returns
 ///
@@ -51,14 +41,15 @@ pub fn measure_height_px(
     font_size: f32,
     line_spacing: f32,
     width: f32,
-    font_bytes: &[u8],
-    location: LocationRef,
+    font: &Font,
 ) -> Result<f32, Box<dyn std::error::Error>> {
-    let harf_font_ref = FontRef::new(font_bytes).expect("For font files to be font files!");
-    let skrifa_font_ref = SkrifaFontRef::new(font_bytes).expect("Fonts to be fonts");
-
-    let metrics = skrifa_font_ref.metrics(Size::new(font_size), location);
-    let line_height = (metrics.ascent - metrics.descent + metrics.leading) * line_spacing;
+    let line_metrics = font
+        .metrics()
+        .scaled_f32(font_size)
+        .h_line()
+        .unwrap_or_default();
+    let line_height =
+        (line_metrics.ascender - line_metrics.descender + line_metrics.line_gap) * line_spacing;
 
     let mut all_lines = Vec::new();
     for text_line in text.lines() {
@@ -73,14 +64,7 @@ pub fn measure_height_px(
                 format!("{} {}", current_line, word)
             };
 
-            if get_text_width(
-                &potential_line,
-                &harf_font_ref,
-                &skrifa_font_ref,
-                font_size,
-                location,
-            ) <= width
-            {
+            if get_text_width(&potential_line, font, font_size) <= width {
                 current_line = potential_line;
             } else {
                 let should_break_word = current_line.is_empty() || potential_line.contains(" ");
@@ -89,21 +73,12 @@ pub fn measure_height_px(
                     lines.push(current_line);
                 }
 
-                if should_break_word
-                    && get_text_width(word, &harf_font_ref, &skrifa_font_ref, font_size, location)
-                        > width
-                {
+                if should_break_word && get_text_width(word, font, font_size) > width {
                     let mut temp_word = String::new();
                     for c in word.chars() {
                         let next_temp_word = format!("{}{}", temp_word, c);
                         if !temp_word.is_empty()
-                            && get_text_width(
-                                &next_temp_word,
-                                &harf_font_ref,
-                                &skrifa_font_ref,
-                                font_size,
-                                location,
-                            ) > width
+                            && get_text_width(&next_temp_word, font, font_size) > width
                         {
                             lines.push(temp_word);
                             temp_word = c.to_string();
@@ -130,8 +105,7 @@ pub fn measure_height_px(
 
 #[cfg(test)]
 mod tests {
-    use harfrust::GlyphPosition;
-    use skrifa::{prelude::LocationRef, FontRef, MetadataProvider};
+    use harfrust::{Font, GlyphPosition};
 
     use crate::{
         assert_matches,
@@ -139,24 +113,16 @@ mod tests {
         testdata,
     };
 
-    // // use pretty_assertions::assert_eq;
-
     #[test]
     fn single_line_height() {
+        let font = Font::new(testdata::ICON_FONT, 0).unwrap();
         let text = "Hello";
         let font_size = 16.0;
         let line_spacing = 1.33;
         let width = 100.0;
 
-        let actual_height = measure_height_px(
-            text.to_string(),
-            font_size,
-            line_spacing,
-            width,
-            testdata::ICON_FONT,
-            LocationRef::default(),
-        )
-        .unwrap();
+        let actual_height =
+            measure_height_px(text.to_string(), font_size, line_spacing, width, &font).unwrap();
         let expected_height = 25.536001f32;
         assert_eq!(
             actual_height, expected_height,
@@ -166,20 +132,14 @@ mod tests {
 
     #[test]
     fn two_lines_height() {
+        let font = Font::new(testdata::ICON_FONT, 0).unwrap();
         let text = "Hello\nWorld!";
         let font_size = 16.0;
         let line_spacing = 1.33;
         let width = 100.0;
 
-        let actual_height = measure_height_px(
-            text.to_string(),
-            font_size,
-            line_spacing,
-            width,
-            testdata::ICON_FONT,
-            LocationRef::default(),
-        )
-        .unwrap();
+        let actual_height =
+            measure_height_px(text.to_string(), font_size, line_spacing, width, &font).unwrap();
         let expected_height = 51.072002f32;
         assert_eq!(
             actual_height, expected_height,
@@ -189,20 +149,14 @@ mod tests {
 
     #[test]
     fn multiple_lines_with_word_breaking_height() {
+        let font = Font::new(testdata::ICON_FONT, 0).unwrap();
         let text = "Hello Looooooooooooooong World and some";
         let font_size = 16.0;
         let line_spacing = 1.33;
         let width = 100.0;
 
-        let actual_height = measure_height_px(
-            text.to_string(),
-            font_size,
-            line_spacing,
-            width,
-            testdata::ICON_FONT,
-            LocationRef::default(),
-        )
-        .unwrap();
+        let actual_height =
+            measure_height_px(text.to_string(), font_size, line_spacing, width, &font).unwrap();
         let expected_height = 178.75201f32;
         assert_eq!(
             actual_height, expected_height,
@@ -212,15 +166,20 @@ mod tests {
 
     #[test]
     fn shaper_uses_location() {
-        let font = FontRef::new(testdata::INCONSOLATA_FONT).unwrap();
+        let font = Font::new(testdata::INCONSOLATA_FONT, 0).unwrap();
 
-        let narrow_shape = shape("A", &font, &font.axes().location([("wdth", 50.0)]));
+        let narrow_font = font.instance_builder().variations([("wdth", 50.0)]).build();
+        let narrow_shape = shape("A", &narrow_font);
         assert_matches!(
             narrow_shape.glyph_positions(),
             [GlyphPosition { x_advance: 250, .. }]
         );
 
-        let wide_shape = shape("A", &font, &font.axes().location([("wdth", 200.0)]));
+        let wide_font = font
+            .instance_builder()
+            .variations([("wdth", 200.0)])
+            .build();
+        let wide_shape = shape("A", &wide_font);
         assert_matches!(
             wide_shape.glyph_positions(),
             [GlyphPosition {
