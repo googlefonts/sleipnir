@@ -5,11 +5,12 @@ use crate::{
 };
 use kurbo::{Affine, BezPath, PathEl, Rect, Shape, Vec2};
 use skrifa::{
-    color::{ColorPainter, CompositeMode, Extend, PaintError},
-    metrics::Metrics,
-    prelude::{LocationRef, Size},
-    raw::{FontRef, ReadError},
-    GlyphId, MetadataProvider,
+    font::{
+        glyph::color::{CompositeMode, Extend, PaintSink},
+        metrics::Metrics,
+        Error as FontError, Font,
+    },
+    GlyphId,
 };
 use thiserror::Error;
 use tiny_skia::{
@@ -20,8 +21,6 @@ use tiny_skia::{
 /// Errors encountered during the text-to-PNG rendering process.
 #[derive(Error, Debug)]
 pub enum TextToPngError {
-    #[error("error reading font bytes: {0}")]
-    ReadError(#[from] ReadError),
     #[error("error encoding bitmap to png: {0}")]
     PngEncodingError(#[from] png::EncodingError),
     #[error("there was no text to render")]
@@ -33,21 +32,13 @@ pub enum TextToPngError {
     #[error("Failed to build render path")]
     PathBuildError,
     #[error("{0}")]
-    PaintError(PaintError),
+    PaintError(#[from] FontError),
     #[error("{0}")]
     GlyphPainterError(#[from] GlyphPainterError),
     #[error("Malformed gradient")]
     MalformedGradient,
     #[error("{0} not supported")]
     NotSupported(&'static str),
-}
-
-// TODO: From<PaintError> can be autoderived with `#[from]` once
-// `PaintError` implements `Error`.
-impl From<PaintError> for TextToPngError {
-    fn from(err: PaintError) -> TextToPngError {
-        TextToPngError::PaintError(err)
-    }
 }
 
 /// The fill rule used in tiny skia.
@@ -80,7 +71,10 @@ impl LineHeight {
     /// Calculates the effective line height in pixels given the font size and font metrics.
     pub fn to_pixels(&self, font_size: f32, metrics: &Metrics) -> f64 {
         match self {
-            LineHeight::Normal => (metrics.ascent - metrics.descent + metrics.leading) as f64,
+            LineHeight::Normal => {
+                let line = metrics.scaled_f32(font_size).h_line().unwrap_or_default();
+                (line.ascender - line.descender + line.line_gap) as f64
+            }
             LineHeight::FontSizeRelative(scale) => *scale as f64 * font_size as f64,
             LineHeight::Absolute(px) => *px as f64,
         }
@@ -89,9 +83,7 @@ impl LineHeight {
 
 /// Options for rendering text to PNG.
 #[derive(Debug, Clone)]
-pub struct Text2PngOptions<'a> {
-    /// The raw font file data.
-    pub font_bytes: &'a [u8],
+pub struct Text2PngOptions {
     /// The size of the font in pixels.
     pub font_size: f32,
     /// The strategy used to calculate the line height.
@@ -100,31 +92,26 @@ pub struct Text2PngOptions<'a> {
     pub foreground: Color,
     /// The background color of the resulting PNG.
     pub background: Color,
-    /// The font variations and settings.
-    pub location: LocationRef<'a>,
 }
 
-impl<'a> Text2PngOptions<'a> {
+impl Text2PngOptions {
     /// Creates a new set of options with default values.
     ///
     /// # Example
     /// ```
     /// # use tiny_skia::Color;
     /// # use sleipnir::text2png::Text2PngOptions;
-    /// # let font_bytes = Vec::new();
     /// let options = Text2PngOptions {
     ///     foreground: Color::from_rgba8(255, 0, 0, 255),
-    ///     ..Text2PngOptions::new(&font_bytes, 24.0)
+    ///     ..Text2PngOptions::new(24.0)
     /// };
     /// ```
-    pub fn new(font_bytes: &'a [u8], font_size: f32) -> Self {
+    pub fn new(font_size: f32) -> Self {
         Self {
-            font_bytes,
             font_size,
             line_height: LineHeight::default(),
             foreground: Color::BLACK,
             background: Color::TRANSPARENT,
-            location: LocationRef::default(),
         }
     }
 }
@@ -133,28 +120,33 @@ impl<'a> Text2PngOptions<'a> {
 ///
 /// # Arguments
 /// * `text` - The string to render.
+/// * `font` - The font instance (at the desired variation location).
 /// * `options` - Configuration for the rendering process.
 ///
 /// # Errors
-/// Returns [`TextToPngError`] if the font is invalid, the text is empty,
+/// Returns [`TextToPngError`] if the text is empty, contains unmapped characters,
 /// or PNG encoding fails.
-pub fn text2png(text: &str, options: &Text2PngOptions) -> Result<Vec<u8>, TextToPngError> {
-    let font = FontRef::new(options.font_bytes)?;
-    let harf_font = harfrust::Font::new(options.font_bytes.to_vec(), 0)
-        .ok_or(ReadError::MalformedData("Invalid font"))?;
-    let color_glyphs = font.color_glyphs();
+pub fn text2png(
+    text: &str,
+    font: &Font,
+    options: &Text2PngOptions,
+) -> Result<Vec<u8>, TextToPngError> {
     if text.split_whitespace().count() == 0 {
         return Err(TextToPngError::NoText);
     }
 
-    let size = Size::new(options.font_size);
-    let metrics = font.metrics(size, options.location);
-    let line_height = options.line_height.to_pixels(options.font_size, &metrics);
-    let scale = size.linear_scale(metrics.units_per_em);
+    let color_glyphs = font.color_glyphs();
+    let metrics = font.metrics();
+    let line_height = options.line_height.to_pixels(options.font_size, metrics);
+    let scale = if metrics.units_per_em > 0 {
+        options.font_size / metrics.units_per_em as f32
+    } else {
+        0.0
+    };
 
-    let mut painter = GlyphPainter::new(&font, options.location, options.foreground, size);
+    let mut painter = GlyphPainter::from_font(font, options.foreground, Some(options.font_size));
     for (line_num, line) in text.lines().enumerate() {
-        let glyphs = shape(line, &harf_font, options.location);
+        let glyphs = shape(line, font);
         painter.x = 0.0;
         for (glyph_info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
             // TODO: Use positions from `shape` instead of assuming left-to-right, top-to-bottom.
@@ -171,9 +163,9 @@ pub fn text2png(text: &str, options: &Text2PngOptions) -> Result<Vec<u8>, TextTo
                 return Err(TextToPngError::UnmappedCharError(unmapped_char));
             }
             match color_glyphs.get(glyph_id) {
-                Some(color_glyph) => color_glyph.paint(options.location, &mut painter)?,
+                Some(color_glyph) => color_glyph.paint(&mut painter)?,
                 None => {
-                    painter.fill_glyph(glyph_id, None, foreground_paint());
+                    PaintSink::fill_glyph(&mut painter, glyph_id, None, foreground_paint());
                 }
             };
             painter.x += pos.x_advance as f64 * scale as f64;
@@ -539,7 +531,7 @@ impl ToTinySkia for kurbo::Point {
 
 #[cfg(test)]
 mod tests {
-    use skrifa::{FontRef, MetadataProvider};
+    use skrifa::Font;
     use tiny_skia::{Color, Pixmap};
 
     use crate::{
@@ -547,14 +539,20 @@ mod tests {
         text2png::{text2png, LineHeight, Text2PngOptions, TextToPngError},
     };
 
+    fn load_font(bytes: &'static [u8]) -> Font {
+        Font::new(bytes, 0).unwrap()
+    }
+
     #[test]
     fn ligature() {
+        let font = load_font(testdata::CAVEAT_FONT);
         let png_bytes = text2png(
             "fitto",
+            &font,
             &Text2PngOptions {
                 foreground: Color::from_rgba8(255, 255, 255, 255),
                 background: Color::from_rgba8(20, 20, 20, 255),
-                ..Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)
+                ..Text2PngOptions::new(24.0)
             },
         )
         .expect("To draw PNG");
@@ -564,12 +562,14 @@ mod tests {
 
     #[test]
     fn two_lines() {
+        let font = load_font(testdata::CAVEAT_FONT);
         let png_bytes = text2png(
             "hello\nworld",
+            &font,
             &Text2PngOptions {
                 foreground: Color::from_rgba8(255, 255, 255, 255),
                 background: Color::from_rgba8(20, 20, 20, 255),
-                ..Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)
+                ..Text2PngOptions::new(24.0)
             },
         )
         .expect("To draw PNG");
@@ -579,22 +579,22 @@ mod tests {
 
     #[test]
     fn spaces_are_rendered() {
-        let png_bytes = text2png(
-            "hello world",
-            &Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0),
-        )
-        .expect("To draw PNG");
+        let font = load_font(testdata::CAVEAT_FONT);
+        let png_bytes =
+            text2png("hello world", &font, &Text2PngOptions::new(24.0)).expect("To draw PNG");
 
         assert_file_eq!(png_bytes, "render_spaces.png");
     }
 
     #[test]
     fn colored_font() {
+        let font = load_font(testdata::NABLA_FONT);
         let png_bytes = text2png(
             "abab\nABAB",
+            &font,
             &Text2PngOptions {
                 background: Color::WHITE,
-                ..Text2PngOptions::new(testdata::NABLA_FONT, 64.0)
+                ..Text2PngOptions::new(64.0)
             },
         )
         .unwrap();
@@ -603,50 +603,46 @@ mod tests {
 
     #[test]
     fn sweep_gradient() {
+        let font = load_font(testdata::COLR_FONT);
         let sweep_gradient_text ="\u{f0200}\u{f0201}\u{f0202}\u{f0203}\u{f0204}\u{f0205}\u{f0206}\u{f0207}\u{f0208}\u{f0209}\u{f020a}\u{f020b}\u{f020c}\u{f020d}\u{f020e}\u{f020f}\n\u{f0210}\u{f0211}\u{f0212}\u{f0213}\u{f0214}\u{f0215}\u{f0216}\u{f0217}\u{f0218}\u{f0219}\u{f021a}\u{f021b}\u{f021c}\u{f021d}\u{f021e}\u{f021f}\n\u{f0220}\u{f0221}\u{f0222}\u{f0223}\u{f0224}\u{f0225}\u{f0226}\u{f0227}\u{f0228}\u{f0229}\u{f022a}\u{f022b}\u{f022c}\u{f022d}\u{f022e}\u{f022f}\n\u{f0230}\u{f0231}\u{f0232}\u{f0233}\u{f0234}\u{f0235}\u{f0236}\u{f0237}\u{f0238}\u{f0239}\u{f023a}\u{f023b}\u{f023c}\u{f023d}\u{f023e}\u{f023f}\n\u{f0240}\u{f0241}\u{f0242}\u{f0243}\u{f0244}\u{f0245}\u{f0246}\u{f0247}";
-        let png_bytes = text2png(
-            sweep_gradient_text,
-            &Text2PngOptions::new(testdata::COLR_FONT, 64.0),
-        )
-        .unwrap();
+        let png_bytes = text2png(sweep_gradient_text, &font, &Text2PngOptions::new(64.0)).unwrap();
         assert_file_eq!(png_bytes, "sweep_gradient.png");
     }
 
     #[test]
     fn composite_mode_porter_duff() {
+        let font = load_font(testdata::COLR_FONT);
         let porter_duff_text = "\u{f0a00}\u{f0a01}\u{f0a02}\u{f0a03}\u{f0a04}\u{f0a05}\u{f0a06}\u{f0a07}\u{f0a08}\u{f0a09}\u{f0a0a}\u{f0a0b}\u{f0a0c}";
-        let png_bytes = text2png(
-            porter_duff_text,
-            &Text2PngOptions::new(testdata::COLR_FONT, 64.0),
-        )
-        .unwrap();
+        let png_bytes = text2png(porter_duff_text, &font, &Text2PngOptions::new(64.0)).unwrap();
         assert_file_eq!(png_bytes, "composite_mode_porter_duff.png");
     }
 
     #[test]
     fn composite_mode_blend() {
+        let font = load_font(testdata::COLR_FONT);
         let blend_text = "\u{f0a0d}\u{f0a0e}\u{f0a0f}\u{f0a10}\u{f0a11}\u{f0a12}\u{f0a13}\u{f0a14}\u{f0a15}\u{f0a16}\u{f0a17}";
-        let png_bytes =
-            text2png(blend_text, &Text2PngOptions::new(testdata::COLR_FONT, 64.0)).unwrap();
+        let png_bytes = text2png(blend_text, &font, &Text2PngOptions::new(64.0)).unwrap();
         assert_file_eq!(png_bytes, "composite_mode_blend.png");
     }
 
     #[test]
     fn composite_mode_hsl() {
+        let font = load_font(testdata::COLR_FONT);
         let hsl_text = "\u{f0a18}\u{f0a19}\u{f0a1a}\u{f0a1b}";
-        let png_bytes =
-            text2png(hsl_text, &Text2PngOptions::new(testdata::COLR_FONT, 64.0)).unwrap();
+        let png_bytes = text2png(hsl_text, &font, &Text2PngOptions::new(64.0)).unwrap();
         assert_file_eq!(png_bytes, "composite_mode_hsl.png");
     }
 
     #[test]
     fn complex_emoji() {
+        let font = load_font(testdata::NOTO_EMOJI_FONT);
         // TODO: Improve the centering algorithm.
         let png_bytes = text2png(
             "🥳👯‍♀️",
+            &font,
             &Text2PngOptions {
                 background: Color::WHITE,
-                ..Text2PngOptions::new(testdata::NOTO_EMOJI_FONT, 64.0)
+                ..Text2PngOptions::new(64.0)
             },
         )
         .unwrap();
@@ -655,19 +651,22 @@ mod tests {
 
     #[test]
     fn empty_string_produces_error() {
+        let font = load_font(testdata::CAVEAT_FONT);
         assert_matches!(
-            text2png("", &Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)),
+            text2png("", &font, &Text2PngOptions::new(24.0)),
             Err(TextToPngError::NoText)
         );
     }
 
     #[test]
     fn unmapped_character_produces_error() {
+        let font = load_font(testdata::NABLA_FONT);
         assert_matches!(
             text2png(
                 // "c" is not included in our subsetted NABLA_FONT used for testing.
                 "abcab",
-                &Text2PngOptions::new(testdata::NABLA_FONT, 64.0),
+                &font,
+                &Text2PngOptions::new(64.0),
             ),
             Err(TextToPngError::UnmappedCharError('c'))
         );
@@ -675,46 +674,41 @@ mod tests {
 
     #[test]
     fn whitespace_only_produces_error() {
+        let font = load_font(testdata::CAVEAT_FONT);
         assert_matches!(
-            text2png("\n \n", &Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)),
+            text2png("\n \n", &font, &Text2PngOptions::new(24.0)),
             Err(TextToPngError::NoText)
         );
 
         assert_matches!(
-            text2png("\r", &Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)),
+            text2png("\r", &font, &Text2PngOptions::new(24.0)),
             Err(TextToPngError::NoText)
         );
         assert_matches!(
-            text2png("\t", &Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)),
+            text2png("\t", &font, &Text2PngOptions::new(24.0)),
             Err(TextToPngError::NoText)
-        );
-    }
-
-    #[test]
-    fn bad_font_data_produces_error() {
-        let bad_font_data = &[];
-        assert_matches!(
-            text2png("hello world", &Text2PngOptions::new(bad_font_data, 24.0)),
-            Err(TextToPngError::ReadError(_))
         );
     }
 
     #[test]
     fn zero_size_font_produces_error() {
+        let font = load_font(testdata::CAVEAT_FONT);
         assert_matches!(
-            text2png("hello", &Text2PngOptions::new(testdata::CAVEAT_FONT, 0.0)),
+            text2png("hello", &font, &Text2PngOptions::new(0.0)),
             Err(TextToPngError::TextTooSmall)
         );
     }
 
     #[test]
     fn zero_or_negative_line_height_returns_text_too_small_error() {
+        let font = load_font(testdata::CAVEAT_FONT);
         assert_matches!(
             text2png(
                 "hello",
+                &font,
                 &Text2PngOptions {
                     line_height: LineHeight::FontSizeRelative(0.0),
-                    ..Text2PngOptions::new(testdata::CAVEAT_FONT, 12.0)
+                    ..Text2PngOptions::new(12.0)
                 },
             ),
             Err(TextToPngError::TextTooSmall)
@@ -723,9 +717,10 @@ mod tests {
         assert_matches!(
             text2png(
                 "hello",
+                &font,
                 &Text2PngOptions {
                     line_height: LineHeight::Absolute(0.0),
-                    ..Text2PngOptions::new(testdata::CAVEAT_FONT, 12.0)
+                    ..Text2PngOptions::new(12.0)
                 },
             ),
             Err(TextToPngError::TextTooSmall)
@@ -743,27 +738,16 @@ mod tests {
 
     #[test]
     fn variable_font() {
-        let default = Pixmap::decode_png(
-            &text2png(
-                "AA",
-                &Text2PngOptions::new(testdata::INCONSOLATA_FONT, 24.0),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let font = load_font(testdata::INCONSOLATA_FONT);
+        let default =
+            Pixmap::decode_png(&text2png("AA", &font, &Text2PngOptions::new(24.0)).unwrap())
+                .unwrap();
+        let wide_heavy_font = font
+            .instance_builder()
+            .variations([("wght", 900.0), ("wdth", 200.0)])
+            .build();
         let wide_heavy = Pixmap::decode_png(
-            &text2png(
-                "AA",
-                &Text2PngOptions {
-                    location: (&FontRef::new(testdata::INCONSOLATA_FONT)
-                        .unwrap()
-                        .axes()
-                        .location([("wght", 900.0), ("wdth", 200.0)]))
-                        .into(),
-                    ..Text2PngOptions::new(testdata::INCONSOLATA_FONT, 24.0)
-                },
-            )
-            .unwrap(),
+            &text2png("AA", &wide_heavy_font, &Text2PngOptions::new(24.0)).unwrap(),
         )
         .unwrap();
 
@@ -784,11 +768,13 @@ mod tests {
 
     #[test]
     fn lines_with_normal_line_height_spaces_lines_by_font_metrics() {
+        let font = load_font(testdata::CAVEAT_FONT);
         let png = text2png(
             "hello\nworld",
+            &font,
             &Text2PngOptions {
                 line_height: LineHeight::Normal,
-                ..Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)
+                ..Text2PngOptions::new(24.0)
             },
         )
         .unwrap();
@@ -801,11 +787,13 @@ mod tests {
 
     #[test]
     fn lines_with_custom_font_size_relative_multiplier_scales_proportionally() {
+        let font = load_font(testdata::CAVEAT_FONT);
         let png = text2png(
             "hello\nworld",
+            &font,
             &Text2PngOptions {
                 line_height: LineHeight::FontSizeRelative(1.5),
-                ..Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)
+                ..Text2PngOptions::new(24.0)
             },
         )
         .unwrap();
@@ -817,11 +805,13 @@ mod tests {
 
     #[test]
     fn lines_with_absolute_line_height_spaces_lines_by_fixed_pixels() {
+        let font = load_font(testdata::CAVEAT_FONT);
         let png = text2png(
             "hello\nworld",
+            &font,
             &Text2PngOptions {
                 line_height: LineHeight::Absolute(50.0),
-                ..Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)
+                ..Text2PngOptions::new(24.0)
             },
         )
         .unwrap();
@@ -833,7 +823,8 @@ mod tests {
 
     #[test]
     fn default_options_applies_normal_line_height() {
-        let png = text2png("hello", &Text2PngOptions::new(testdata::CAVEAT_FONT, 24.0)).unwrap();
+        let font = load_font(testdata::CAVEAT_FONT);
+        let png = text2png("hello", &font, &Text2PngOptions::new(24.0)).unwrap();
         let pixmap = Pixmap::decode_png(&png).unwrap();
 
         // Default should be Normal -> 30.24px -> ceil 31px.
