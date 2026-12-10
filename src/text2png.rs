@@ -140,6 +140,8 @@ impl<'a> Text2PngOptions<'a> {
 /// or PNG encoding fails.
 pub fn text2png(text: &str, options: &Text2PngOptions) -> Result<Vec<u8>, TextToPngError> {
     let font = FontRef::new(options.font_bytes)?;
+    let harf_font = harfrust::Font::new(options.font_bytes.to_vec(), 0)
+        .ok_or(ReadError::MalformedData("Invalid font"))?;
     let color_glyphs = font.color_glyphs();
     if text.split_whitespace().count() == 0 {
         return Err(TextToPngError::NoText);
@@ -152,7 +154,7 @@ pub fn text2png(text: &str, options: &Text2PngOptions) -> Result<Vec<u8>, TextTo
 
     let mut painter = GlyphPainter::new(&font, options.location, options.foreground, size);
     for (line_num, line) in text.lines().enumerate() {
-        let glyphs = shape(line, &font, options.location);
+        let glyphs = shape(line, &harf_font, options.location);
         painter.x = 0.0;
         for (glyph_info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
             // TODO: Use positions from `shape` instead of assuming left-to-right, top-to-bottom.

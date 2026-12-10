@@ -1,23 +1,31 @@
-use harfrust::{FontRef, GlyphBuffer, ShapeOptions, ShaperData, ShaperInstance, UnicodeBuffer};
+use harfrust::{Buffer, Font, ShapeOptions, ShaperFont};
 use skrifa::{
     prelude::{LocationRef, Size},
     FontRef as SkrifaFontRef, MetadataProvider,
 };
 
-pub fn shape<'a>(text: &str, font: &FontRef, location: impl Into<LocationRef<'a>>) -> GlyphBuffer {
-    let instance = ShaperInstance::from_coords(font, location.into().coords().iter().copied());
-    let data = ShaperData::new(font);
-    let shaper = data.shaper(font).instance(Some(&instance)).build();
+pub fn shape<'a>(text: &str, font: &Font, location: impl Into<LocationRef<'a>>) -> Buffer {
+    let location = location.into();
+    let instance = if location.coords().is_empty() {
+        font.clone()
+    } else {
+        font.instance_builder()
+            .normalized_coords(location.coords().iter().copied())
+            .build()
+    };
+    let shaper_font = ShaperFont::new(&instance);
 
-    let mut buffer = UnicodeBuffer::new();
+    let mut buffer = Buffer::new();
     buffer.push_str(text);
     buffer.guess_segment_properties();
-    shaper.shape(buffer, ShapeOptions::default())
+    harfrust::shape(&shaper_font, &mut buffer, ShapeOptions::default())
+        .expect("Failed to shape text");
+    buffer
 }
 
 fn get_text_width(
     text: &str,
-    font: &FontRef,
+    font: &Font,
     skrifa_font: &SkrifaFontRef,
     font_size: f32,
     location: LocationRef,
@@ -54,7 +62,7 @@ pub fn measure_height_px(
     font_bytes: &[u8],
     location: LocationRef,
 ) -> Result<f32, Box<dyn std::error::Error>> {
-    let harf_font_ref = FontRef::new(font_bytes).expect("For font files to be font files!");
+    let harf_font = Font::new(font_bytes.to_vec(), 0).expect("For font files to be font files!");
     let skrifa_font_ref = SkrifaFontRef::new(font_bytes).expect("Fonts to be fonts");
 
     let metrics = skrifa_font_ref.metrics(Size::new(font_size), location);
@@ -75,7 +83,7 @@ pub fn measure_height_px(
 
             if get_text_width(
                 &potential_line,
-                &harf_font_ref,
+                &harf_font,
                 &skrifa_font_ref,
                 font_size,
                 location,
@@ -90,7 +98,7 @@ pub fn measure_height_px(
                 }
 
                 if should_break_word
-                    && get_text_width(word, &harf_font_ref, &skrifa_font_ref, font_size, location)
+                    && get_text_width(word, &harf_font, &skrifa_font_ref, font_size, location)
                         > width
                 {
                     let mut temp_word = String::new();
@@ -99,7 +107,7 @@ pub fn measure_height_px(
                         if !temp_word.is_empty()
                             && get_text_width(
                                 &next_temp_word,
-                                &harf_font_ref,
+                                &harf_font,
                                 &skrifa_font_ref,
                                 font_size,
                                 location,
@@ -130,7 +138,7 @@ pub fn measure_height_px(
 
 #[cfg(test)]
 mod tests {
-    use harfrust::GlyphPosition;
+    use harfrust::{Font, GlyphPosition};
     use skrifa::{prelude::LocationRef, FontRef, MetadataProvider};
 
     use crate::{
@@ -212,15 +220,16 @@ mod tests {
 
     #[test]
     fn shaper_uses_location() {
-        let font = FontRef::new(testdata::INCONSOLATA_FONT).unwrap();
+        let font = Font::new(testdata::INCONSOLATA_FONT, 0).unwrap();
+        let skrifa_font = FontRef::new(testdata::INCONSOLATA_FONT).unwrap();
 
-        let narrow_shape = shape("A", &font, &font.axes().location([("wdth", 50.0)]));
+        let narrow_shape = shape("A", &font, &skrifa_font.axes().location([("wdth", 50.0)]));
         assert_matches!(
             narrow_shape.glyph_positions(),
             [GlyphPosition { x_advance: 250, .. }]
         );
 
-        let wide_shape = shape("A", &font, &font.axes().location([("wdth", 200.0)]));
+        let wide_shape = shape("A", &font, &skrifa_font.axes().location([("wdth", 200.0)]));
         assert_matches!(
             wide_shape.glyph_positions(),
             [GlyphPosition {

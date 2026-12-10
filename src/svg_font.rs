@@ -326,10 +326,12 @@ fn collect_single_substitutions<'a>(
                 if let Ok(coverage) = table.coverage() {
                     for glyph_id in coverage.iter() {
                         map.insert(
-                            glyph_id.into(),
+                            glyph_id,
                             GlyphId::new(
-                                (glyph_id.to_u16() as i32 + table.delta_glyph_id() as i32) as u16
-                                    as u32,
+                                (glyph_id.to_u32() as i32)
+                                    .wrapping_add(table.delta_glyph_id() as i32)
+                                    as u32
+                                    & 0xFFFF,
                             ),
                         );
                     }
@@ -340,7 +342,31 @@ fn collect_single_substitutions<'a>(
                     for (glyph_id, subst_glyph_id) in
                         coverage.iter().zip(table.substitute_glyph_ids())
                     {
-                        map.insert(glyph_id.into(), subst_glyph_id.get().into());
+                        map.insert(glyph_id, subst_glyph_id.get().into());
+                    }
+                }
+            }
+            SingleSubst::Format3(table) => {
+                if let Ok(coverage) = table.coverage() {
+                    for glyph_id in coverage.iter() {
+                        map.insert(
+                            glyph_id,
+                            GlyphId::new(
+                                (glyph_id.to_u32() as i32)
+                                    .wrapping_add(table.delta_glyph_id().to_i32())
+                                    as u32
+                                    & 0xFF_FFFF,
+                            ),
+                        );
+                    }
+                }
+            }
+            SingleSubst::Format4(table) => {
+                if let Ok(coverage) = table.coverage() {
+                    for (glyph_id, subst_glyph_id) in
+                        coverage.iter().zip(table.substitute_glyph_ids())
+                    {
+                        map.insert(glyph_id, subst_glyph_id.get().into());
                     }
                 }
             }
