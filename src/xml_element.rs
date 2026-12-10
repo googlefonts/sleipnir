@@ -5,6 +5,9 @@ use tiny_skia::{Color, ColorU8};
 /// This struct allows building a tree of elements with attributes and children,
 /// and then serializing it to a string using `std::fmt::Display`.
 ///
+/// Attribute values are XML-escaped on serialization, illegal XML 1.0 control
+/// characters are omitted, and element/attribute names are validated as XML names.
+///
 /// # Example
 ///
 /// ```ignore
@@ -21,15 +24,70 @@ use tiny_skia::{Color, ColorU8};
 ///
 /// println!("{}", svg);
 /// ```
-///
-/// # TODO
-///
-/// Consider using another Xml builder implementation that can handle things like escapes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct XmlElement {
     tag: String,
-    attributes: Vec<(String, String)>,
+    attributes: Vec<XmlAttribute>,
     children: Vec<XmlElement>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct XmlAttribute {
+    name: String,
+    value: String,
+    escape_non_ascii: bool,
+}
+
+fn is_valid_xml_ncname(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Returns whether `name` is a valid ASCII XML QName (`NCName` or `NCName:NCName`).
+pub(crate) fn is_valid_xml_name(name: &str) -> bool {
+    match name.split_once(':') {
+        Some((prefix, local)) => is_valid_xml_ncname(prefix) && is_valid_xml_ncname(local),
+        None => is_valid_xml_ncname(name),
+    }
+}
+
+fn write_escaped_attr_value(
+    f: &mut std::fmt::Formatter<'_>,
+    value: &str,
+    escape_non_ascii: bool,
+) -> std::fmt::Result {
+    for c in value.chars() {
+        match c {
+            '&' => f.write_str("&amp;")?,
+            '"' => f.write_str("&quot;")?,
+            '\'' => f.write_str("&apos;")?,
+            '<' => f.write_str("&lt;")?,
+            '>' => f.write_str("&gt;")?,
+            '\t' => f.write_str("&#x9;")?,
+            '\n' => f.write_str("&#xa;")?,
+            '\r' => f.write_str("&#xd;")?,
+            // Omit characters illegal in XML 1.0 (control chars and non-characters).
+            '\x00'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F' | '\u{FFFE}' | '\u{FFFF}' => {}
+            c if escape_non_ascii && !(' '..='~').contains(&c) => {
+                write!(f, "&#x{:x};", c as u32)?;
+            }
+            c => write!(f, "{c}")?,
+        }
+    }
+    Ok(())
+}
+
+fn write_attribute(f: &mut std::fmt::Formatter<'_>, attr: &XmlAttribute) -> std::fmt::Result {
+    if !is_valid_xml_name(&attr.name) {
+        return Err(std::fmt::Error);
+    }
+    write!(f, "{}=\"", attr.name)?;
+    write_escaped_attr_value(f, &attr.value, attr.escape_non_ascii)?;
+    f.write_str("\"")
 }
 
 /// A color with hexadecimal string formatting.
@@ -114,12 +172,26 @@ impl XmlElement {
 
     /// Adds an attribute to the element.
     pub fn add_attribute(&mut self, name: &str, value: impl ToString) {
-        self.attributes.push((name.to_string(), value.to_string()));
+        self.attributes.push(XmlAttribute {
+            name: name.to_string(),
+            value: value.to_string(),
+            escape_non_ascii: false,
+        });
     }
 
     /// Adds an attribute to the element.
     pub fn with_attribute(mut self, name: &str, value: impl ToString) -> Self {
         self.add_attribute(name, value);
+        self
+    }
+
+    /// Adds an attribute whose non-ASCII characters are serialized as `&#x...;` numeric references.
+    pub fn with_attribute_ascii_escaped(mut self, name: &str, value: impl ToString) -> Self {
+        self.attributes.push(XmlAttribute {
+            name: name.to_string(),
+            value: value.to_string(),
+            escape_non_ascii: true,
+        });
         self
     }
 
@@ -148,16 +220,18 @@ impl XmlElement {
     /// Sets an attribute on the element, updating its value in-place if it already exists,
     /// or appending it if not.
     pub fn set_attribute(&mut self, name: &str, value: impl ToString) {
-        if let Some((_, v)) = self.attributes.iter_mut().find(|(k, _)| k == name) {
-            *v = value.to_string();
+        if let Some(attr) = self.attributes.iter_mut().find(|a| a.name == name) {
+            attr.value = value.to_string();
         } else {
             self.add_attribute(name, value);
         }
     }
 
-    /// Returns the attributes of the element.
-    pub fn attributes(&self) -> &[(String, String)] {
-        &self.attributes
+    /// Returns an iterator over `(name, value)` pairs for the element's attributes.
+    pub fn attributes(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.attributes
+            .iter()
+            .map(|a| (a.name.as_str(), a.value.as_str()))
     }
 
     /// Returns a mutable slice of the children of the element.
@@ -175,12 +249,16 @@ impl XmlElement {
 ///   lines (one per line) instead of all on the same line as the opening tag.
 impl std::fmt::Display for XmlElement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !is_valid_xml_name(&self.tag) {
+            return Err(std::fmt::Error);
+        }
         if let Some(width) = f.width() {
             self.fmt_with_indent(f, 0, width, f.alternate())
         } else {
             write!(f, "<{}", self.tag)?;
-            for (name, value) in &self.attributes {
-                write!(f, " {}=\"{}\"", name, value)?;
+            for attr in &self.attributes {
+                f.write_str(" ")?;
+                write_attribute(f, attr)?;
             }
 
             if self.children.is_empty() {
@@ -205,22 +283,26 @@ impl XmlElement {
         indent_size: usize,
         alternate: bool,
     ) -> std::fmt::Result {
+        if !is_valid_xml_name(&self.tag) {
+            return Err(std::fmt::Error);
+        }
         let indent = " ".repeat(indent_level * indent_size);
         write!(f, "{}<{}", indent, self.tag)?;
 
         if alternate && !self.attributes.is_empty() {
             let attr_indent = " ".repeat((indent_level + 1) * indent_size);
-            for (i, (name, value)) in self.attributes.iter().enumerate() {
+            for (i, attr) in self.attributes.iter().enumerate() {
                 if i == 0 {
                     write!(f, " ")?;
                 } else {
                     write!(f, "\n{}", attr_indent)?;
                 }
-                write!(f, "{}=\"{}\"", name, value)?;
+                write_attribute(f, attr)?;
             }
         } else {
-            for (name, value) in &self.attributes {
-                write!(f, " {}=\"{}\"", name, value)?;
+            for attr in &self.attributes {
+                f.write_str(" ")?;
+                write_attribute(f, attr)?;
             }
         }
 
@@ -384,11 +466,8 @@ mod tests {
         el.set_attribute("fill", "#ffffff");
 
         assert_eq!(
-            el.attributes(),
-            &[
-                ("fill".to_string(), "#ffffff".to_string()),
-                ("d".to_string(), "M 0 0".to_string()),
-            ]
+            el.attributes().collect::<Vec<_>>(),
+            vec![("fill", "#ffffff"), ("d", "M 0 0")]
         );
     }
 
@@ -401,12 +480,8 @@ mod tests {
         el.set_attribute("stroke", "#123456");
 
         assert_eq!(
-            el.attributes(),
-            &[
-                ("fill".to_string(), "#000000".to_string()),
-                ("d".to_string(), "M 0 0".to_string()),
-                ("stroke".to_string(), "#123456".to_string()),
-            ]
+            el.attributes().collect::<Vec<_>>(),
+            vec![("fill", "#000000"), ("d", "M 0 0"), ("stroke", "#123456"),]
         );
     }
 
@@ -420,5 +495,125 @@ mod tests {
         }
 
         assert_eq!(parent.to_string(), "<g><path fill=\"#ffffff\"/></g>");
+    }
+
+    #[test]
+    fn attribute_value_escapes_xml_special_chars() {
+        let payload = r#"a & b < c > d "e""#;
+        let el = XmlElement::new("rect").with_attribute("val", payload);
+
+        for xml in [format!("{el}"), format!("{el:2}"), format!("{el:#4}")] {
+            let doc = roxmltree::Document::parse(&xml)
+                .unwrap_or_else(|e| panic!("expected valid XML, got error {e} for:\n{xml}"));
+            let root = doc.root_element();
+            assert_eq!(root.tag_name().name(), "rect");
+            assert_eq!(root.attribute("val"), Some(payload));
+            assert_eq!(root.attributes().len(), 1);
+        }
+    }
+
+    #[test]
+    fn attribute_value_prevents_tag_breakout_injection() {
+        let payload = r#"x"/><script>alert(1)</script><rect a=""#;
+        let parent = XmlElement::new("parent")
+            .with_child(XmlElement::new("rect").with_attribute("name", payload));
+
+        for xml in [
+            format!("{parent}"),
+            format!("{parent:2}"),
+            format!("{parent:#4}"),
+        ] {
+            let doc = roxmltree::Document::parse(&xml)
+                .unwrap_or_else(|e| panic!("expected valid XML, got error {e} for:\n{xml}"));
+            assert!(
+                !doc.descendants()
+                    .any(|n| n.is_element() && n.tag_name().name() == "script"),
+                "injected <script> element found in:\n{xml}"
+            );
+            let children: Vec<_> = doc
+                .root_element()
+                .children()
+                .filter(|n| n.is_element())
+                .collect();
+            assert_eq!(children.len(), 1, "unexpected children in:\n{xml}");
+            assert_eq!(children[0].tag_name().name(), "rect");
+            assert_eq!(children[0].attribute("name"), Some(payload));
+        }
+    }
+
+    #[test]
+    fn attribute_value_prevents_attribute_injection() {
+        let payload = r#"x" onload="evil()"#;
+        let el = XmlElement::new("rect").with_attribute("name", payload);
+
+        for xml in [format!("{el}"), format!("{el:2}"), format!("{el:#4}")] {
+            let doc = roxmltree::Document::parse(&xml)
+                .unwrap_or_else(|e| panic!("expected valid XML, got error {e} for:\n{xml}"));
+            let root = doc.root_element();
+            assert_eq!(
+                root.attribute("onload"),
+                None,
+                "injected onload attribute found in:\n{xml}"
+            );
+            assert_eq!(
+                root.attributes().len(),
+                1,
+                "unexpected attributes in:\n{xml}"
+            );
+            assert_eq!(root.attribute("name"), Some(payload));
+        }
+    }
+
+    #[test]
+    fn attribute_name_prevents_injection() {
+        let cases = [
+            (r#"a="b" onload"#, "evil()"),
+            (r#"foo" onload="evil()" x"#, "y"),
+            (r#"a="b"/><script/><rect x"#, "y"),
+        ];
+
+        for (name, value) in cases {
+            let parent = XmlElement::new("parent")
+                .with_child(XmlElement::new("rect").with_attribute(name, value));
+            for xml in [
+                {
+                    let mut s = String::new();
+                    std::fmt::write(&mut s, format_args!("{parent}")).map(|()| s)
+                },
+                {
+                    let mut s = String::new();
+                    std::fmt::write(&mut s, format_args!("{parent:2}")).map(|()| s)
+                },
+                {
+                    let mut s = String::new();
+                    std::fmt::write(&mut s, format_args!("{parent:#4}")).map(|()| s)
+                },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let doc = roxmltree::Document::parse(&xml).unwrap_or_else(|e| {
+                    panic!("expected valid XML for name={name:?}, got error {e} for:\n{xml}")
+                });
+                assert!(
+                    !doc.descendants()
+                        .any(|n| n.is_element() && n.tag_name().name() == "script"),
+                    "injected <script> element found in:\n{xml}"
+                );
+                assert!(
+                    !doc.descendants().any(|n| n.attribute("onload").is_some()),
+                    "injected onload attribute found in:\n{xml}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_value_strips_illegal_xml_control_chars() {
+        let el = XmlElement::new("rect").with_attribute("val", "a\x00b\x07c\x1fd\te\nf");
+        let xml = el.to_string();
+        let doc = roxmltree::Document::parse(&xml)
+            .unwrap_or_else(|e| panic!("expected valid XML, got error {e} for:\n{xml}"));
+        assert_eq!(doc.root_element().attribute("val"), Some("abcd\te\nf"));
     }
 }

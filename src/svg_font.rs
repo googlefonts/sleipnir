@@ -204,18 +204,12 @@ fn create_glyph_element(
     }
     let path = pen.into_inner();
 
-    let escaped_codepoint = match char::from_u32(codepoint) {
-        Some('\'') => "&apos;".to_string(),
-        Some('\"') => "&quot;".to_string(),
-        Some('&') => "&amp;".to_string(),
-        Some('<') => "&lt;".to_string(),
-        Some('>') => "&gt;".to_string(),
-        Some(c) if (' '..='~').contains(&c) => c.to_string(),
-        _ => format!("&#x{:x};", codepoint),
-    };
+    let unicode = char::from_u32(codepoint)
+        .map(|c| c.to_string())
+        .unwrap_or_default();
 
     let mut glyph = XmlElement::new("glyph")
-        .with_attribute("unicode", escaped_codepoint)
+        .with_attribute_ascii_escaped("unicode", unicode)
         .with_attribute("glyph-name", glyph_name)
         .with_attribute("horiz-adv-x", advance_width);
 
@@ -380,6 +374,116 @@ mod tests {
     use super::*;
     use crate::testdata;
     use skrifa::FontRef;
+    use write_fonts::{
+        tables::{
+            cmap::Cmap,
+            name::{Name, NameRecord},
+            post::Post,
+        },
+        types::NameId,
+        FontBuilder,
+    };
+
+    const ALLOWED_SVG_FONT_TAGS: &[&str] = &["svg", "defs", "font", "font-face", "glyph", "hkern"];
+
+    fn parse_and_assert_safe_svg_font(svg_bytes: &[u8]) -> String {
+        let svg_string = String::from_utf8(svg_bytes.to_vec()).unwrap();
+        let doc = roxmltree::Document::parse_with_options(
+            &svg_string,
+            roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("expected valid SVG/XML, got error {e} for:\n{svg_string}"));
+
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            let tag = node.tag_name().name();
+            assert!(
+                ALLOWED_SVG_FONT_TAGS.contains(&tag),
+                "unexpected injected element <{tag}> found in:\n{svg_string}"
+            );
+            assert_eq!(
+                node.attribute("onload"),
+                None,
+                "injected onload attribute on <{tag}> found in:\n{svg_string}"
+            );
+        }
+        svg_string
+    }
+
+    fn build_font_with_family_name(base_font: &[u8], family_name: &str) -> Vec<u8> {
+        let font = FontRef::new(base_font).unwrap();
+        let name_table = Name::new(vec![NameRecord::new(
+            3,      // Windows platform
+            1,      // Unicode BMP
+            0x0409, // English (US)
+            NameId::FAMILY_NAME,
+            family_name.to_string().into(),
+        )]);
+        FontBuilder::new()
+            .add_table(&name_table)
+            .unwrap()
+            .copy_missing_tables(font)
+            .build()
+    }
+
+    fn build_font_with_glyph_names(
+        base_font: &[u8],
+        overrides: &[(usize, &str)],
+        kern_pairs: &[(u16, u16, i16)],
+    ) -> Vec<u8> {
+        let font = FontRef::new(base_font).unwrap();
+        let num_glyphs = font.maxp().unwrap().num_glyphs() as usize;
+        let mut names: Vec<String> = (0..num_glyphs)
+            .map(|gid| {
+                if gid == 0 {
+                    ".notdef".to_string()
+                } else {
+                    format!("g{gid}")
+                }
+            })
+            .collect();
+        for &(gid, name) in overrides {
+            names[gid] = name.to_string();
+        }
+        let post = Post::new_v2(names.iter().map(String::as_str));
+
+        let mut builder = FontBuilder::new();
+        builder.add_table(&post).unwrap();
+
+        if !kern_pairs.is_empty() {
+            // Map a codepoint outside generate_svg_font's hardcoded ranges so no <glyph>
+            // elements are emitted and this font isolates <hkern> g1/g2 serialization.
+            let cmap = Cmap::from_mappings(vec![('\u{E000}', GlyphId::new(1))]).unwrap();
+            builder.add_table(&cmap).unwrap();
+
+            // Build an OpenType Format 0 `kern` table.
+            let n_pairs = kern_pairs.len() as u16;
+            let subtable_len: u16 = 6 + 8 + n_pairs * 6;
+            let mut kern = Vec::with_capacity(4 + subtable_len as usize);
+            // Table header: version = 0, nTables = 1
+            kern.extend_from_slice(&0u16.to_be_bytes());
+            kern.extend_from_slice(&1u16.to_be_bytes());
+            // Subtable header: version = 0, length, coverage = 0x0001 (format 0, horizontal)
+            kern.extend_from_slice(&0u16.to_be_bytes());
+            kern.extend_from_slice(&subtable_len.to_be_bytes());
+            kern.extend_from_slice(&0x0001u16.to_be_bytes());
+            // Format 0 header: nPairs, searchRange, entrySelector, rangeShift
+            kern.extend_from_slice(&n_pairs.to_be_bytes());
+            kern.extend_from_slice(&0u16.to_be_bytes());
+            kern.extend_from_slice(&0u16.to_be_bytes());
+            kern.extend_from_slice(&0u16.to_be_bytes());
+            for &(left, right, value) in kern_pairs {
+                kern.extend_from_slice(&left.to_be_bytes());
+                kern.extend_from_slice(&right.to_be_bytes());
+                kern.extend_from_slice(&value.to_be_bytes());
+            }
+            builder.add_raw(Tag::new(b"kern"), kern);
+        }
+
+        builder.copy_missing_tables(font).build()
+    }
 
     #[test]
     fn test_generate_svg_font_caveat() {
@@ -391,5 +495,81 @@ mod tests {
         let svg_string = String::from_utf8(svg_bytes).unwrap();
 
         assert_eq!(svg_string, testdata::NOTO_KUF_ARABIC_SVG);
+    }
+
+    #[test]
+    fn svg_font_prevents_injection_via_font_family() {
+        let payloads = [
+            r#"Evil"/><script>alert(1)</script><font-face a=""#,
+            r#"Evil" onload="alert(1)"#,
+        ];
+        for payload in payloads {
+            let font_bytes = build_font_with_family_name(testdata::INCONSOLATA_FONT, payload);
+            let font = FontRef::new(&font_bytes).unwrap();
+            let svg_bytes = generate_svg_font(&font, "safe_id").unwrap();
+            parse_and_assert_safe_svg_font(&svg_bytes);
+        }
+    }
+
+    #[test]
+    fn svg_font_prevents_injection_via_font_id() {
+        let payloads = [
+            r#"id"/><script>alert(1)</script><font a=""#,
+            r#"id" onload="alert(1)"#,
+        ];
+        let font = FontRef::new(testdata::INCONSOLATA_FONT).unwrap();
+        for payload in payloads {
+            let svg_bytes = generate_svg_font(&font, payload).unwrap();
+            parse_and_assert_safe_svg_font(&svg_bytes);
+        }
+    }
+
+    #[test]
+    fn svg_font_prevents_injection_via_glyph_name() {
+        let payloads = [
+            r#"A"/><script>alert(1)</script><glyph a=""#,
+            r#"A" onload="alert(1)"#,
+        ];
+        for payload in payloads {
+            let font_bytes =
+                build_font_with_glyph_names(testdata::INCONSOLATA_FONT, &[(1, payload)], &[]);
+            let font = FontRef::new(&font_bytes).unwrap();
+            assert_eq!(
+                font.charmap().map('A').map(|g| g.to_u32()),
+                Some(1),
+                "expected 'A' to map to gid 1"
+            );
+            let svg_bytes = generate_svg_font(&font, "safe_id").unwrap();
+            let svg_str = parse_and_assert_safe_svg_font(&svg_bytes);
+            assert!(
+                svg_str.contains("<glyph"),
+                "expected <glyph> in:\n{svg_str}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_font_prevents_injection_via_hkern_glyph_names() {
+        let payloads = [
+            (
+                r#"A"/><script>alert(1)</script><hkern a=""#,
+                r#"B"/><script>alert(2)</script><hkern b=""#,
+            ),
+            (r#"A" onload="alert(1)"#, r#"B" onload="alert(2)"#),
+        ];
+        for (g1_payload, g2_payload) in payloads {
+            let font_bytes = build_font_with_glyph_names(
+                testdata::NABLA_FONT,
+                &[(1, g1_payload), (2, g2_payload)],
+                &[(1, 2, -50)],
+            );
+            let font = FontRef::new(&font_bytes).unwrap();
+            let svg_bytes = generate_svg_font(&font, "safe_id").unwrap();
+            let svg_str = parse_and_assert_safe_svg_font(&svg_bytes);
+            assert!(
+                svg_str.contains("<hkern"),
+                "expected <hkern> in:\n{svg_str}"
+            );
+        }
     }
 }

@@ -1,7 +1,11 @@
 //! Produces Android Vector Drawable XML of icons in Google-style icon fonts
 
 use super::{draw_glyph, get_pen, DrawOptions, DrawingInstructions, GlyphType};
-use crate::{error::DrawSvgError, pathstyle::SvgPathStyle, xml_element::XmlElement};
+use crate::{
+    error::DrawSvgError,
+    pathstyle::SvgPathStyle,
+    xml_element::{is_valid_xml_name, XmlElement},
+};
 
 pub(super) fn draw_android_vector_drawable(
     di: DrawingInstructions,
@@ -39,9 +43,21 @@ pub(super) fn draw_android_vector_drawable(
         );
 
     for attr in &options.additional_attributes {
-        if let Some((name, value)) = attr.split_once('=') {
-            vector.add_attribute(name, value.trim_matches('"'));
+        let Some((name, raw_value)) = attr.split_once('=') else {
+            return Err(DrawSvgError::ParseError(format!(
+                "Invalid attribute: {attr}"
+            )));
+        };
+        if !is_valid_xml_name(name) {
+            return Err(DrawSvgError::ParseError(format!(
+                "Invalid attribute: {attr}"
+            )));
         }
+        let value = raw_value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw_value);
+        vector.add_attribute(name, value);
     }
 
     Ok(format!("{:#4}", vector))
@@ -155,5 +171,99 @@ mod tests {
     android:autoMirrored="true">
 "#,
         );
+    }
+
+    fn assert_safe_android_xml_for_additional_attributes(additional_attributes: Vec<String>) {
+        let font = FontRef::new(testdata::ICON_FONT).unwrap();
+        let loc = font.axes().location(&[
+            ("wght", 400.0),
+            ("opsz", 24.0),
+            ("GRAD", 0.0),
+            ("FILL", 1.0),
+        ]);
+        let options = DrawOptions {
+            additional_attributes,
+            ..DrawOptions::new(
+                iconid::MAIL.clone(),
+                24.0,
+                (&loc).into(),
+                SvgPathStyle::Compact(2),
+                DrawType::AndroidVectorDrawable,
+            )
+        };
+
+        if let Ok(xml) = font.draw_icon(&options) {
+            let doc = roxmltree::Document::parse(&xml)
+                .unwrap_or_else(|e| panic!("expected valid XML, got error {e} for:\n{xml}"));
+            for node in doc.descendants().filter(|n| n.is_element()) {
+                let tag = node.tag_name().name();
+                assert!(
+                    matches!(tag, "vector" | "path"),
+                    "unexpected injected element <{tag}> found in:\n{xml}"
+                );
+                assert_eq!(
+                    node.attribute("onload"),
+                    None,
+                    "injected onload attribute on <{tag}> found in:\n{xml}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_xml_additional_attributes_prevents_name_injection() {
+        assert_safe_android_xml_for_additional_attributes(vec![
+            r#"foo" onload="evil()" x=y"#.to_string()
+        ]);
+        assert_safe_android_xml_for_additional_attributes(vec![
+            r#"foo><script/><bar=baz"#.to_string()
+        ]);
+        assert_safe_android_xml_for_additional_attributes(vec![
+            r#"android:tint" onload="evil()""#.to_string()
+        ]);
+        assert_safe_android_xml_for_additional_attributes(vec![r#"android:="value""#.to_string()]);
+        assert_safe_android_xml_for_additional_attributes(vec![r#":foo="value""#.to_string()]);
+        assert_safe_android_xml_for_additional_attributes(vec![r#"a:b:c="value""#.to_string()]);
+    }
+
+    #[test]
+    fn draw_xml_additional_attributes_allows_custom_xml_names() {
+        let font = FontRef::new(testdata::ICON_FONT).unwrap();
+        let loc = font.axes().location(&[
+            ("wght", 400.0),
+            ("opsz", 24.0),
+            ("GRAD", 0.0),
+            ("FILL", 1.0),
+        ]);
+        let options = DrawOptions {
+            additional_attributes: vec![
+                r#"xmlns:android-dev="http://example.com/android-dev""#.to_string(),
+                r#"android-dev:new-thing="true""#.to_string(),
+            ],
+            ..DrawOptions::new(
+                iconid::MAIL.clone(),
+                24.0,
+                (&loc).into(),
+                SvgPathStyle::Compact(2),
+                DrawType::AndroidVectorDrawable,
+            )
+        };
+        let xml = font.draw_icon(&options).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(
+            doc.root_element()
+                .attribute(("http://example.com/android-dev", "new-thing")),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn draw_xml_additional_attributes_prevents_value_injection() {
+        assert_safe_android_xml_for_additional_attributes(vec![
+            r##"android:tint="#000" onload="evil()""##.to_string(),
+        ]);
+        assert_safe_android_xml_for_additional_attributes(vec![
+            r#"android:tint="x"><script/><vector a="y""#.to_string(),
+        ]);
     }
 }
