@@ -739,9 +739,8 @@ mod tests {
                 let Some(outline) = outlines.get(gid) else {
                     continue;
                 };
-                let mut pen = SvgPathPen::new_with_transform(Affine::new([
-                    1.0, 0.0, 0.0, -1.0, 0.0, 0.0,
-                ]));
+                let mut pen =
+                    SvgPathPen::new_with_transform(Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
                 outline
                     .draw(
                         DrawSettings::unhinted(Size::unscaled(), &loc)

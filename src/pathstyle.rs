@@ -320,8 +320,7 @@ impl ToSvgCoord for f64 {
         draw_type: DrawingCommandType,
     ) -> String {
         let prec = path_style.precision();
-        (self.round_prec(prec) - other.round_prec(prec))
-            .write_absolute_coord(path_style, draw_type)
+        (self.round_prec(prec) - other.round_prec(prec)).write_absolute_coord(path_style, draw_type)
     }
 }
 
@@ -1055,22 +1054,34 @@ mod tests {
         let mut h0_path = BezPath::new();
         h0_path.move_to((0.4, 0.0));
         h0_path.line_to((0.8, 0.0));
-        assert_eq!(SvgPathStyle::minimized(0).write_svg_path(&h0_path), "M0,0h1");
+        assert_eq!(
+            SvgPathStyle::minimized(0).write_svg_path(&h0_path),
+            "M0,0h1"
+        );
 
         let mut v0_path = BezPath::new();
         v0_path.move_to((0.0, 0.4));
         v0_path.line_to((0.0, 0.8));
-        assert_eq!(SvgPathStyle::minimized(0).write_svg_path(&v0_path), "M0,0v1");
+        assert_eq!(
+            SvgPathStyle::minimized(0).write_svg_path(&v0_path),
+            "M0,0v1"
+        );
 
         let mut h0_prec1 = BezPath::new();
         h0_prec1.move_to((0.04, 0.0));
         h0_prec1.line_to((0.08, 0.0));
-        assert_eq!(SvgPathStyle::minimized(1).write_svg_path(&h0_prec1), "M0,0h.1");
+        assert_eq!(
+            SvgPathStyle::minimized(1).write_svg_path(&h0_prec1),
+            "M0,0h.1"
+        );
 
         let mut h0_prec2 = BezPath::new();
         h0_prec2.move_to((0.004, 0.0));
         h0_prec2.line_to((0.008, 0.0));
-        assert_eq!(SvgPathStyle::minimized(2).write_svg_path(&h0_prec2), "M0,0h.01");
+        assert_eq!(
+            SvgPathStyle::minimized(2).write_svg_path(&h0_prec2),
+            "M0,0h.01"
+        );
 
         // Issue 1b: cumulative drift across consecutive relative steps of +1.4 / -1.4 at
         // precision 0, and scaled equivalents at precision 1 and 2.
@@ -1082,16 +1093,11 @@ mod tests {
                     drift_path.line_to((100.0 + sign * (k as f64) * step, 50.0));
                 }
                 for k in 1..=10 {
-                    drift_path.line_to((
-                        100.0 + sign * 10.0 * step,
-                        50.0 + sign * (k as f64) * step,
-                    ));
+                    drift_path
+                        .line_to((100.0 + sign * 10.0 * step, 50.0 + sign * (k as f64) * step));
                 }
                 // Also include diagonal lines and quad/cubic curves.
-                drift_path.line_to((
-                    100.0 + sign * 11.0 * step,
-                    50.0 + sign * 11.0 * step,
-                ));
+                drift_path.line_to((100.0 + sign * 11.0 * step, 50.0 + sign * 11.0 * step));
                 drift_path.quad_to(
                     (100.0 + sign * 12.0 * step, 50.0 + sign * 11.5 * step),
                     (100.0 + sign * 13.0 * step, 50.0 + sign * 12.5 * step),
