@@ -319,7 +319,8 @@ impl ToSvgCoord for f64 {
         path_style: SvgPathStyle,
         draw_type: DrawingCommandType,
     ) -> String {
-        (self - other).write_absolute_coord(path_style, draw_type)
+        let prec = path_style.precision();
+        (self.round_prec(prec) - other.round_prec(prec)).write_absolute_coord(path_style, draw_type)
     }
 }
 
@@ -350,7 +351,8 @@ impl ToSvgCoord for Point {
         path_style: SvgPathStyle,
         draw_type: DrawingCommandType,
     ) -> String {
-        (*self - other)
+        let prec = path_style.precision();
+        (self.round_prec(prec) - other.round_prec(prec))
             .to_point()
             .write_absolute_coord(path_style, draw_type)
     }
@@ -1043,5 +1045,110 @@ mod tests {
         assert_eq!("1.2", super::round_coord(1.203, 2));
         assert_eq!("1.21", super::round_coord(1.205, 2));
         assert_eq!("1.21", super::round_coord(1.207, 2));
+    }
+
+    #[test]
+    fn relative_deltas_do_not_drift_or_emit_zero_length_segments() {
+        // Issue 1a: zero-length `h0`/`v0` emitted when unrounded delta (0.8 - 0.4 = 0.4) rounds
+        // to 0 even though rounded endpoints (0 -> 1) differ.
+        let mut h0_path = BezPath::new();
+        h0_path.move_to((0.4, 0.0));
+        h0_path.line_to((0.8, 0.0));
+        assert_eq!(
+            SvgPathStyle::minimized(0).write_svg_path(&h0_path),
+            "M0,0h1"
+        );
+
+        let mut v0_path = BezPath::new();
+        v0_path.move_to((0.0, 0.4));
+        v0_path.line_to((0.0, 0.8));
+        assert_eq!(
+            SvgPathStyle::minimized(0).write_svg_path(&v0_path),
+            "M0,0v1"
+        );
+
+        let mut h0_prec1 = BezPath::new();
+        h0_prec1.move_to((0.04, 0.0));
+        h0_prec1.line_to((0.08, 0.0));
+        assert_eq!(
+            SvgPathStyle::minimized(1).write_svg_path(&h0_prec1),
+            "M0,0h.1"
+        );
+
+        let mut h0_prec2 = BezPath::new();
+        h0_prec2.move_to((0.004, 0.0));
+        h0_prec2.line_to((0.008, 0.0));
+        assert_eq!(
+            SvgPathStyle::minimized(2).write_svg_path(&h0_prec2),
+            "M0,0h.01"
+        );
+
+        // Issue 1b: cumulative drift across consecutive relative steps of +1.4 / -1.4 at
+        // precision 0, and scaled equivalents at precision 1 and 2.
+        for (precision, step) in [(0usize, 1.4_f64), (1, 0.14), (2, 0.014)] {
+            for sign in [1.0_f64, -1.0] {
+                let mut drift_path = BezPath::new();
+                drift_path.move_to((100.0, 50.0));
+                for k in 1..=10 {
+                    drift_path.line_to((100.0 + sign * (k as f64) * step, 50.0));
+                }
+                for k in 1..=10 {
+                    drift_path
+                        .line_to((100.0 + sign * 10.0 * step, 50.0 + sign * (k as f64) * step));
+                }
+                // Also include diagonal lines and quad/cubic curves.
+                drift_path.line_to((100.0 + sign * 11.0 * step, 50.0 + sign * 11.0 * step));
+                drift_path.quad_to(
+                    (100.0 + sign * 12.0 * step, 50.0 + sign * 11.5 * step),
+                    (100.0 + sign * 13.0 * step, 50.0 + sign * 12.5 * step),
+                );
+                drift_path.curve_to(
+                    (100.0 + sign * 14.0 * step, 50.0 + sign * 13.0 * step),
+                    (100.0 + sign * 15.0 * step, 50.0 + sign * 13.5 * step),
+                    (100.0 + sign * 16.0 * step, 50.0 + sign * 14.0 * step),
+                );
+
+                let compact_svg = SvgPathStyle::compact(precision).write_svg_path(&drift_path);
+                let unchanged_svg = SvgPathStyle::unchanged(precision).write_svg_path(&drift_path);
+                let parsed_compact = BezPath::from_svg(&compact_svg).expect("valid compact SVG");
+                let parsed_unchanged =
+                    BezPath::from_svg(&unchanged_svg).expect("valid unchanged SVG");
+
+                assert_eq!(
+                    parsed_compact.elements().len(),
+                    parsed_unchanged.elements().len(),
+                    "element count mismatch at precision {precision} sign {sign}: {compact_svg}"
+                );
+                for (c_el, u_el) in parsed_compact
+                    .elements()
+                    .iter()
+                    .zip(parsed_unchanged.elements().iter())
+                {
+                    let endpoint = |el: &kurbo::PathEl| match *el {
+                        kurbo::PathEl::MoveTo(p)
+                        | kurbo::PathEl::LineTo(p)
+                        | kurbo::PathEl::QuadTo(_, p)
+                        | kurbo::PathEl::CurveTo(_, _, p) => p,
+                        kurbo::PathEl::ClosePath => Point::default(),
+                    };
+                    let cp = endpoint(c_el);
+                    let up = endpoint(u_el);
+                    assert!(
+                        cp.distance(up) < 1e-9,
+                        "drift at precision {precision} sign {sign}: compact {cp:?} != unchanged {up:?}\ncompact:   {compact_svg}\nunchanged: {unchanged_svg}"
+                    );
+                }
+            }
+        }
+
+        // Verify Kt relative output also rounds endpoints before subtracting.
+        let mut kt_path = BezPath::new();
+        kt_path.move_to((100.4, 0.0));
+        kt_path.line_to((100.8, 0.0));
+        let kt_out = SvgPathStyle::compact(0).write_kt_path(&kt_path);
+        assert!(
+            kt_out.contains("horizontalLineToRelative(1f)"),
+            "expected relative delta 1f in Kt output, got: {kt_out}"
+        );
     }
 }

@@ -12,22 +12,27 @@ use kurbo::{Arc, ParamCurve, Point, QuadBez, SvgArc, Vec2};
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct MakeArcsConfig {
     /// Coefficient of the rounding step `10^-precision` (SVGO default: `2.5`; lossy font-unit
-    /// default at precision 2: `250.0`, i.e. `2.5` units).
+    /// default: `250.0`, capped by `max_error` at `2.5` units for `precision <= 2`).
     pub threshold: f64,
     /// Maximum allowed radial deviation as a percentage of the arc radius (SVGO default: `0.5`;
     /// lossy font-unit default: `6.0`).
     pub tolerance: f64,
+    /// Optional absolute upper bound on radial deviation in path coordinate units, independent of
+    /// `precision` (e.g. `Some(2.5)` for [`Self::lossy`]).
+    pub max_error: Option<f64>,
     /// When `true`, verifies both directions densely (quads -> arc and arc -> quads).
     pub symmetric_check: bool,
 }
 
 impl MakeArcsConfig {
-    /// Lossy font-coordinate arc fitting (up to `2.5` units at precision 2, capped at `6%` of
-    /// the radius for small shapes), with two-way symmetric verification.
+    /// Lossy font-coordinate arc fitting (up to `2.5` units for `precision <= 2`, scaling down at
+    /// higher precisions, and capped at `6%` of the radius for small shapes), with two-way
+    /// symmetric verification.
     pub const fn lossy() -> Self {
         Self {
             threshold: 250.0,
             tolerance: 6.0,
+            max_error: Some(2.5),
             symmetric_check: true,
         }
     }
@@ -37,6 +42,7 @@ impl MakeArcsConfig {
         Self {
             threshold: 2.5,
             tolerance: 0.5,
+            max_error: None,
             symmetric_check: true,
         }
     }
@@ -44,7 +50,11 @@ impl MakeArcsConfig {
     /// Computes the effective radial tolerance for an arc of radius `r` at `precision`.
     pub fn effective_tolerance(&self, precision: usize, r: f64) -> f64 {
         let error = 10f64.powi(-(precision as i32));
-        let base_tol = (self.threshold * error).min(self.tolerance * r / 100.0);
+        let mut max_tol = self.threshold * error;
+        if let Some(cap) = self.max_error {
+            max_tol = max_tol.min(cap);
+        }
+        let base_tol = max_tol.min(self.tolerance * r / 100.0);
         if r < 25.0 {
             base_tol.min(r * 0.015)
         } else {
@@ -221,7 +231,18 @@ fn try_fit_partial_arc(
         (false, false) => &gen_standard,
         (false, true) => &gen_small,
     };
-    for &cand_r in candidates {
+    let mut prev_tried: [f64; 5] = [f64::NAN; 5];
+    let mut prev_len = 0;
+    for &raw_cand_r in candidates {
+        // Only validate and emit radii representable at `precision`; otherwise `arc_to` would
+        // re-round the radius (e.g. `r_half` at `precision == 0`) after verification and could
+        // violate `near_semicircle` or `eff_tol`.
+        let cand_r = raw_cand_r.round_prec(precision);
+        if prev_tried[..prev_len].contains(&cand_r) {
+            continue;
+        }
+        prev_tried[prev_len] = cand_r;
+        prev_len += 1;
         // For near-semicircles, never emit a radius larger than chord / 2, which would draw a
         // shallower minor arc and shift the semicircle center.
         if near_semicircle && cand_r > chord / 2.0 + 1e-9 {
@@ -632,5 +653,136 @@ mod tests {
                 .write_svg_path(&path),
             "M0,0q1,1 2,0 1-1 2,0 1,1 2,0"
         );
+    }
+
+    #[test]
+    fn precision_zero_does_not_emit_unverified_rounded_half_integer_arc_radius() {
+        let make_quad_circle = |cx: f64, cy: f64, r: f64, n_quads: usize| {
+            let mut path = BezPath::new();
+            let dtheta = std::f64::consts::TAU / (n_quads as f64);
+            let rc = r / (dtheta * 0.5).cos();
+            path.move_to((cx + r, cy));
+            for i in 0..n_quads {
+                let a0 = (i as f64) * dtheta;
+                let a1 = a0 + dtheta;
+                let amid = (a0 + a1) * 0.5;
+                path.quad_to(
+                    (cx + rc * amid.cos(), cy + rc * amid.sin()),
+                    (cx + r * a1.cos(), cy + r * a1.sin()),
+                );
+            }
+            path.close_path();
+            path
+        };
+
+        // Circle of radius 3.5 centered at (0.5, 0.0) has integer endpoints (4, 0) and (-3, 0)
+        // with chord = 7.0 (chord / 2 = 3.5). At precision 0, validating r_half = 3.5 and then
+        // rounding to 4 during formatting previously emitted `a4,4` (center shifted by 1.94 units).
+        let small = make_quad_circle(0.5, 0.0, 3.5, 8);
+        let svg_p0 = SvgPathStyle::minimized(0).write_svg_path(&small);
+        assert!(
+            !svg_p0.contains("a4,4") && !svg_p0.contains("A4,4") && !svg_p0.contains('.'),
+            "precision 0 emitted unverified rounded radius 4 for r=3.5 circle: {svg_p0}"
+        );
+        // At precision 1 and 2, half-integer radius 3.5 is representable and should still fit.
+        assert_eq!(
+            SvgPathStyle::minimized(1).write_svg_path(&small),
+            "M4,0a3.5,3.5 0 0,1-7,0 3.5,3.5 0 0,1 7,0Z"
+        );
+        assert_eq!(
+            SvgPathStyle::minimized(2).write_svg_path(&small),
+            "M4,0a3.5,3.5 0 0,1-7,0 3.5,3.5 0 0,1 7,0Z"
+        );
+
+        // Large circle of radius 100.5 centered at (0.5, 0.0) has integer endpoints (101, 0) and
+        // (-100, 0) with chord = 201.0. At precision 0, r_chord = 100 fits cleanly (SVG F.6.6
+        // scales it to 100.5 with exact center), whereas r_half = 100.5 -> 101 must not be used.
+        let large = make_quad_circle(0.5, 0.0, 100.5, 8);
+        let large_p0 = SvgPathStyle::minimized(0).write_svg_path(&large);
+        assert_eq!(large_p0, "M101,0a100,100 0 0,1-201,0 100,100 0 0,1 201,0Z");
+    }
+
+    #[test]
+    fn lossy_effective_tolerance_stays_bounded_at_low_precision() {
+        let lossy = crate::pathstyle::MakeArcsConfig::lossy();
+        assert_eq!(lossy.effective_tolerance(0, 400.0), 2.5);
+        assert_eq!(lossy.effective_tolerance(1, 400.0), 2.5);
+        assert_eq!(lossy.effective_tolerance(2, 400.0), 2.5);
+        assert!((lossy.effective_tolerance(3, 400.0) - 0.25).abs() < 1e-12);
+        assert!((lossy.effective_tolerance(4, 400.0) - 0.025).abs() < 1e-12);
+
+        // Percentage cap (6% of r = 1.8) and small-radius cap (1.5% of r = 0.15) remain intact.
+        for precision in [0, 1, 2] {
+            assert!((lossy.effective_tolerance(precision, 30.0) - 1.8).abs() < 1e-12);
+            assert!((lossy.effective_tolerance(precision, 10.0) - 0.15).abs() < 1e-12);
+        }
+
+        // Exact SVGO rule continues to scale with 10^-precision without an extra cap.
+        let svgo = crate::pathstyle::MakeArcsConfig::svgo();
+        assert!((svgo.effective_tolerance(0, 1000.0) - 2.5).abs() < 1e-12);
+        assert!((svgo.effective_tolerance(1, 1000.0) - 0.25).abs() < 1e-12);
+        assert!((svgo.effective_tolerance(2, 1000.0) - 0.025).abs() < 1e-12);
+    }
+
+    #[test]
+    fn minimized_matches_unchanged_visually_at_low_precisions() {
+        let font = FontRef::new(testdata::MATERIAL_SYMBOLS_POPULAR).unwrap();
+        let outlines = font.outline_glyphs();
+        let loc = font.axes().location(&[("wght", 400.0), ("opsz", 24.0)]);
+
+        for precision in [0usize, 1] {
+            for icon in font.icons().unwrap() {
+                let name = icon.names.first().cloned().unwrap_or_default();
+                let gid = IconIdentifier::GlyphId(icon.gid)
+                    .resolve(&font, &loc)
+                    .unwrap();
+                let Some(outline) = outlines.get(gid) else {
+                    continue;
+                };
+                let mut pen =
+                    SvgPathPen::new_with_transform(Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+                outline
+                    .draw(
+                        DrawSettings::unhinted(Size::unscaled(), &loc)
+                            .with_path_style(PathStyle::HarfBuzz),
+                        &mut pen,
+                    )
+                    .unwrap();
+                let path = pen.into_inner();
+                if path.elements().is_empty() {
+                    continue;
+                }
+
+                let unchanged_d = SvgPathStyle::unchanged(precision).write_svg_path(&path);
+                let minimized_d = SvgPathStyle::minimized(precision).write_svg_path(&path);
+                if precision == 0 {
+                    assert!(
+                        !minimized_d.contains('.'),
+                        "{name} at precision 0 emitted decimal point: {minimized_d}"
+                    );
+                }
+
+                let unchanged_pix = rasterize_svg_path(&unchanged_d);
+                let minimized_pix = rasterize_svg_path(&minimized_d);
+                let max_alpha_diff = unchanged_pix
+                    .pixels()
+                    .iter()
+                    .zip(minimized_pix.pixels().iter())
+                    .map(|(a, b)| a.alpha().abs_diff(b.alpha()))
+                    .max()
+                    .unwrap_or(0);
+                let mean_alpha_diff: f64 = unchanged_pix
+                    .pixels()
+                    .iter()
+                    .zip(minimized_pix.pixels().iter())
+                    .map(|(a, b)| f64::from(a.alpha().abs_diff(b.alpha())) / 255.0)
+                    .sum::<f64>()
+                    / (24.0 * 24.0);
+                assert!(
+                    max_alpha_diff <= 48 && mean_alpha_diff < 0.015,
+                    "{name} at precision {precision}: visual mismatch (max_alpha_diff={max_alpha_diff}/255, mean_alpha_diff={mean_alpha_diff:.4})\nunchanged: {unchanged_d}\nminimized: {minimized_d}"
+                );
+            }
+        }
     }
 }
