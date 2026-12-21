@@ -45,7 +45,7 @@ public val Mail: ImageVector
             quadToRelative(0.83f, 0f, 1.41f, 0.59f)
             quadTo(22f, 5.18f, 22f, 6f)
             verticalLineTo(18f)
-            quadToRelative(0f, 0.82f, -0.59f, 1.41f)
+            quadToRelative(0f, 0.83f, -0.59f, 1.41f)
             reflectiveQuadTo(20f, 20f)
             horizontalLineTo(4f)
             close()
