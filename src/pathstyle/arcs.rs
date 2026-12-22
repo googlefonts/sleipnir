@@ -754,11 +754,17 @@ mod tests {
                 }
 
                 let unchanged_d = SvgPathStyle::unchanged(precision).write_svg_path(&path);
-                let minimized_d = SvgPathStyle::minimized(precision).write_svg_path(&path);
+                let minimized_d = SvgPathStyle::minimized(precision)
+                    .with_round_relative_endpoints(true)
+                    .write_svg_path(&path);
                 if precision == 0 {
                     assert!(
                         !minimized_d.contains('.'),
                         "{name} at precision 0 emitted decimal point: {minimized_d}"
+                    );
+                    assert!(
+                        !minimized_d.contains("h0") && !minimized_d.contains("v0"),
+                        "{name} at precision 0 emitted zero-length h0/v0 segment: {minimized_d}"
                     );
                 }
 

@@ -95,6 +95,14 @@ pub struct SvgPathStyle {
     pub leading_zero: bool,
     /// Convert circular quadratic Bézier runs into SVG `A`/`a` arcs (`SVGO makeArcs`).
     pub make_arcs: Option<MakeArcsConfig>,
+    /// Round both endpoints to `precision` before subtracting when emitting relative coordinates.
+    ///
+    /// When `false` (the default in `0.5.x`, preserving byte-identical `0.5.0` output), relative
+    /// coordinates are computed as `(target - current)` and then rounded. When `true`, relative
+    /// coordinates are computed as `round(target) - round(current)`, preventing cumulative
+    /// relative-delta drift and zero-length `h0`/`v0` segments at low precisions (especially
+    /// `precision = 0` or `1`).
+    pub round_relative_endpoints: bool,
 }
 
 impl SvgPathStyle {
@@ -114,6 +122,7 @@ impl SvgPathStyle {
             omit_repeated_commands: false,
             leading_zero: false,
             make_arcs: None,
+            round_relative_endpoints: false,
         }
     }
 
@@ -134,6 +143,7 @@ impl SvgPathStyle {
             omit_repeated_commands: false,
             leading_zero: false,
             make_arcs: None,
+            round_relative_endpoints: false,
         }
     }
 
@@ -152,6 +162,7 @@ impl SvgPathStyle {
             omit_repeated_commands: true,
             leading_zero: true,
             make_arcs: Some(MakeArcsConfig::lossy()),
+            round_relative_endpoints: false,
         }
     }
 
@@ -224,6 +235,13 @@ impl SvgPathStyle {
     /// Configure or disable converting circular quadratic Bézier runs into SVG `A`/`a` arcs.
     pub const fn with_make_arcs(mut self, make_arcs: Option<MakeArcsConfig>) -> Self {
         self.make_arcs = make_arcs;
+        self
+    }
+
+    /// Enable or disable rounding both endpoints to `precision` before subtracting in relative
+    /// coordinates.
+    pub const fn with_round_relative_endpoints(mut self, enabled: bool) -> Self {
+        self.round_relative_endpoints = enabled;
         self
     }
 
@@ -319,8 +337,13 @@ impl ToSvgCoord for f64 {
         path_style: SvgPathStyle,
         draw_type: DrawingCommandType,
     ) -> String {
-        let prec = path_style.precision();
-        (self.round_prec(prec) - other.round_prec(prec)).write_absolute_coord(path_style, draw_type)
+        let delta = if path_style.round_relative_endpoints {
+            let prec = path_style.precision();
+            self.round_prec(prec) - other.round_prec(prec)
+        } else {
+            self - other
+        };
+        delta.write_absolute_coord(path_style, draw_type)
     }
 }
 
@@ -351,10 +374,13 @@ impl ToSvgCoord for Point {
         path_style: SvgPathStyle,
         draw_type: DrawingCommandType,
     ) -> String {
-        let prec = path_style.precision();
-        (self.round_prec(prec) - other.round_prec(prec))
-            .to_point()
-            .write_absolute_coord(path_style, draw_type)
+        let delta = if path_style.round_relative_endpoints {
+            let prec = path_style.precision();
+            self.round_prec(prec) - other.round_prec(prec)
+        } else {
+            *self - other
+        };
+        delta.to_point().write_absolute_coord(path_style, draw_type)
     }
 }
 
@@ -1048,6 +1074,46 @@ mod tests {
     }
 
     #[test]
+    fn default_relative_coords_match_v0_5_0_unrounded_subtraction() {
+        assert!(!SvgPathStyle::unchanged(2).round_relative_endpoints);
+        assert!(!SvgPathStyle::compact(2).round_relative_endpoints);
+        assert!(!SvgPathStyle::minimized(2).round_relative_endpoints);
+
+        // At precision 2, (0.828 - 0.004) = 0.824 rounds to 0.82 (0.5.0 behavior), whereas
+        // round(0.828) - round(0.004) = 0.83 - 0.00 = 0.83 when opt-in is enabled.
+        let mut path = BezPath::new();
+        path.move_to((10.0, 10.004));
+        path.line_to((10.0, 10.828));
+        assert_eq!(
+            SvgPathStyle::compact(2).write_svg_path(&path),
+            "M10,10v0.82"
+        );
+        assert_eq!(
+            SvgPathStyle::compact(2)
+                .with_round_relative_endpoints(true)
+                .write_svg_path(&path),
+            "M10,10v0.83"
+        );
+        assert_eq!(
+            SvgPathStyle::minimized(2).write_svg_path(&path),
+            "M10,10v.82"
+        );
+        assert_eq!(
+            SvgPathStyle::minimized(2)
+                .with_round_relative_endpoints(true)
+                .write_svg_path(&path),
+            "M10,10v.83"
+        );
+        assert!(SvgPathStyle::compact(2)
+            .write_kt_path(&path)
+            .contains("verticalLineToRelative(0.82f)"));
+        assert!(SvgPathStyle::compact(2)
+            .with_round_relative_endpoints(true)
+            .write_kt_path(&path)
+            .contains("verticalLineToRelative(0.83f)"));
+    }
+
+    #[test]
     fn relative_deltas_do_not_drift_or_emit_zero_length_segments() {
         // Issue 1a: zero-length `h0`/`v0` emitted when unrounded delta (0.8 - 0.4 = 0.4) rounds
         // to 0 even though rounded endpoints (0 -> 1) differ.
@@ -1055,7 +1121,9 @@ mod tests {
         h0_path.move_to((0.4, 0.0));
         h0_path.line_to((0.8, 0.0));
         assert_eq!(
-            SvgPathStyle::minimized(0).write_svg_path(&h0_path),
+            SvgPathStyle::minimized(0)
+                .with_round_relative_endpoints(true)
+                .write_svg_path(&h0_path),
             "M0,0h1"
         );
 
@@ -1063,7 +1131,9 @@ mod tests {
         v0_path.move_to((0.0, 0.4));
         v0_path.line_to((0.0, 0.8));
         assert_eq!(
-            SvgPathStyle::minimized(0).write_svg_path(&v0_path),
+            SvgPathStyle::minimized(0)
+                .with_round_relative_endpoints(true)
+                .write_svg_path(&v0_path),
             "M0,0v1"
         );
 
@@ -1071,7 +1141,9 @@ mod tests {
         h0_prec1.move_to((0.04, 0.0));
         h0_prec1.line_to((0.08, 0.0));
         assert_eq!(
-            SvgPathStyle::minimized(1).write_svg_path(&h0_prec1),
+            SvgPathStyle::minimized(1)
+                .with_round_relative_endpoints(true)
+                .write_svg_path(&h0_prec1),
             "M0,0h.1"
         );
 
@@ -1079,7 +1151,9 @@ mod tests {
         h0_prec2.move_to((0.004, 0.0));
         h0_prec2.line_to((0.008, 0.0));
         assert_eq!(
-            SvgPathStyle::minimized(2).write_svg_path(&h0_prec2),
+            SvgPathStyle::minimized(2)
+                .with_round_relative_endpoints(true)
+                .write_svg_path(&h0_prec2),
             "M0,0h.01"
         );
 
@@ -1108,7 +1182,9 @@ mod tests {
                     (100.0 + sign * 16.0 * step, 50.0 + sign * 14.0 * step),
                 );
 
-                let compact_svg = SvgPathStyle::compact(precision).write_svg_path(&drift_path);
+                let compact_svg = SvgPathStyle::compact(precision)
+                    .with_round_relative_endpoints(true)
+                    .write_svg_path(&drift_path);
                 let unchanged_svg = SvgPathStyle::unchanged(precision).write_svg_path(&drift_path);
                 let parsed_compact = BezPath::from_svg(&compact_svg).expect("valid compact SVG");
                 let parsed_unchanged =
@@ -1141,11 +1217,13 @@ mod tests {
             }
         }
 
-        // Verify Kt relative output also rounds endpoints before subtracting.
+        // Verify Kt relative output also rounds endpoints before subtracting when opted in.
         let mut kt_path = BezPath::new();
         kt_path.move_to((100.4, 0.0));
         kt_path.line_to((100.8, 0.0));
-        let kt_out = SvgPathStyle::compact(0).write_kt_path(&kt_path);
+        let kt_out = SvgPathStyle::compact(0)
+            .with_round_relative_endpoints(true)
+            .write_kt_path(&kt_path);
         assert!(
             kt_out.contains("horizontalLineToRelative(1f)"),
             "expected relative delta 1f in Kt output, got: {kt_out}"
