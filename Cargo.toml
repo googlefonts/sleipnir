@@ -2,7 +2,7 @@
 name = "sleipnir"
 # TODO(next-breaking-release): Mark public error enums (e.g., `DrawSvgError`) as
 # `#[non_exhaustive]`.
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 license = "MIT/Apache-2.0"
 description = "Memory safe font operations for Google Fonts."
